@@ -109,9 +109,13 @@ when ready to resume downloads. It does not start a test download. During the
 and re-enabling are deferred until the owner has merged and pulled.
 
 Registration replaces the named tasks. Do not run it from a development worktree
-or as a routine cleanup/verification step. Both tasks catch missed runs with
-`StartWhenAvailable` and suppress a second instance of the same task with
-`MultipleInstances IgnoreNew`. These settings do not prevent the two different
+or as a routine cleanup/verification step. Both tasks suppress a second instance
+of the same task with `MultipleInstances IgnoreNew`. They do not use
+`StartWhenAvailable` (owner decision 2026-12-05): when the PC was off at the
+trigger time, stock-research's `StockResearch-CatchUp` task runs the missed
+tasks one at a time, in order (daily download, backfill, then the research
+tasks), 10 minutes after logon or resume. Re-registering with this script keeps
+that setting off. These settings do not prevent the two different
 tasks from overlapping. The 18:25 trigger can overlap a daily run lasting beyond
 25 minutes; do not infer a safe data-maintenance window from the nominal times.
 
