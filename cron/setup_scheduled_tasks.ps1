@@ -30,8 +30,10 @@ $dailyTrigger = New-ScheduledTaskTrigger -Weekly `
 
 $backfillTrigger = New-ScheduledTaskTrigger -Daily -At 18:25
 
+# No -StartWhenAvailable: missed runs are caught up one at a time, in order, by the
+# stock-research task StockResearch-CatchUp (10 minutes after logon or resume).
+# Letting Windows start every missed task at once made them collide after boot.
 $settings = New-ScheduledTaskSettingsSet `
-    -StartWhenAvailable `
     -MultipleInstances IgnoreNew `
     -DontStopOnIdleEnd `
     -ExecutionTimeLimit (New-TimeSpan -Hours 3)
@@ -39,7 +41,6 @@ $settings = New-ScheduledTaskSettingsSet `
 # The crawler has its own 23h budget; this is the scheduler hard-stop backstop.
 # Missed triggers and long daily runs can still cause the two tasks to overlap.
 $backfillSettings = New-ScheduledTaskSettingsSet `
-    -StartWhenAvailable `
     -MultipleInstances IgnoreNew `
     -DontStopOnIdleEnd `
     -ExecutionTimeLimit (New-TimeSpan -Hours 23 -Minutes 30)
