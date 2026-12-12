@@ -1,8 +1,9 @@
 # Register new Windows tasks, or migrate existing actions after pulling a release.
 # Run only from the production checkout. This script never starts a task.
 # -UpdateActionsOnly preserves triggers, principal, settings and enabled state.
+# -CatchUpManagedExternally registers without StartWhenAvailable; see below.
 [CmdletBinding()]
-param([switch]$UpdateActionsOnly)
+param([switch]$UpdateActionsOnly, [switch]$CatchUpManagedExternally)
 
 $ErrorActionPreference = "Stop"
 
@@ -30,10 +31,14 @@ $dailyTrigger = New-ScheduledTaskTrigger -Weekly `
 
 $backfillTrigger = New-ScheduledTaskTrigger -Daily -At 18:25
 
-# No -StartWhenAvailable: missed runs are caught up one at a time, in order, by the
-# stock-research task StockResearch-CatchUp (10 minutes after logon or resume).
-# Letting Windows start every missed task at once made them collide after boot.
+# By default Windows runs a missed trigger soon after the PC is on (StartWhenAvailable).
+# On a machine where stock-research's StockResearch-CatchUp task is registered, enabled
+# and verified, pass -CatchUpManagedExternally: that task then runs missed tasks one at a
+# time, in order, after logon or resume, instead of Windows starting them all at once.
+# Never pass it before the catch-up task works, or missed runs are not caught up at all.
+$startWhenAvailable = -not $CatchUpManagedExternally
 $settings = New-ScheduledTaskSettingsSet `
+    -StartWhenAvailable:$startWhenAvailable `
     -MultipleInstances IgnoreNew `
     -DontStopOnIdleEnd `
     -ExecutionTimeLimit (New-TimeSpan -Hours 3)
@@ -41,6 +46,7 @@ $settings = New-ScheduledTaskSettingsSet `
 # The crawler has its own 23h budget; this is the scheduler hard-stop backstop.
 # Missed triggers and long daily runs can still cause the two tasks to overlap.
 $backfillSettings = New-ScheduledTaskSettingsSet `
+    -StartWhenAvailable:$startWhenAvailable `
     -MultipleInstances IgnoreNew `
     -DontStopOnIdleEnd `
     -ExecutionTimeLimit (New-TimeSpan -Hours 23 -Minutes 30)

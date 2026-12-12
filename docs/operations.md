@@ -110,12 +110,14 @@ and re-enabling are deferred until the owner has merged and pulled.
 
 Registration replaces the named tasks. Do not run it from a development worktree
 or as a routine cleanup/verification step. Both tasks suppress a second instance
-of the same task with `MultipleInstances IgnoreNew`. They do not use
-`StartWhenAvailable` (owner decision 2026-12-05): when the PC was off at the
-trigger time, stock-research's `StockResearch-CatchUp` task runs the missed
-tasks one at a time, in order (daily download, backfill, then the research
-tasks), 10 minutes after logon or resume. Re-registering with this script keeps
-that setting off. These settings do not prevent the two different
+of the same task with `MultipleInstances IgnoreNew`. By default they also use
+`StartWhenAvailable`, so Windows runs a missed trigger soon after the PC is on.
+On a machine where stock-research's `StockResearch-CatchUp` task (owner decision
+2026-12-05) is registered, enabled and verified, register with
+`-CatchUpManagedExternally`: that task then runs missed tasks one at a time, in
+order (daily download, backfill, then the research tasks), 10 minutes after
+logon or resume. Switch only after the catch-up task works; otherwise missed
+runs are never caught up. These settings do not prevent the two different
 tasks from overlapping. The 18:25 trigger can overlap a daily run lasting beyond
 25 minutes; do not infer a safe data-maintenance window from the nominal times.
 
