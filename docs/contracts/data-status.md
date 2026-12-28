@@ -35,10 +35,20 @@ The single mixed aggregate used before 2026-10-28 read the whole table instead:
 2026-10-26 and 2026-10-27, publishing healthy official-price and institutional
 data as `missing`.
 
-Measured on 2026-10-28 with a warm cache, the new reads took 8.5 seconds for
+Measured on 2026-10-28 with a warm cache, the reads took 8.5 seconds for
 official prices and 1.2 seconds for institutional data. After a reboot, one cold
 `(code, date)` index pass over official prices took about 30 seconds. A complete
 cold collection has not been measured.
+
+The row count needs every index entry, so one full pass is the floor. The same
+pass also remembers which codes reach the newest period, and `last_updated` seeks
+only those. Before 2026-12-28 a second `SELECT DISTINCT code` statement scanned
+the whole index again to list the codes.
+
+Each SQLite artifact logs its phases, `group_by_code` and `newest_period`, with
+`wall` and `cpu` seconds. Wall time far above CPU time means the read waited for
+the disk. A repeated pair after `changed during read attempt 1` means the
+artifact was read twice.
 
 All reads of an artifact share one SQLite snapshot and one deadline. That
 deadline includes the stability retry, which never starts after it has passed.
@@ -85,8 +95,8 @@ For dated data (official prices, institutional reports, monthly revenue),
 `last_updated` is the latest fetch timestamp among the rows of the newest stored
 period: when the newest data was last observed. A historical backfill of old
 periods therefore does not make the dataset look recently updated. When no index
-leads with the period column (official prices), a `DISTINCT code` index scan
-finds each code and an index seek reads its newest-period row. For
+leads with the period column (official prices), an index seek reads the
+newest-period row of each code that has one. For
 observation-only data (corporate actions, symbol metadata), `last_updated` is
 the maximum stored fetch timestamp. Parquet uses its file modification time. Both the observation and the period must be recent for daily
 and monthly data. Freshness is a conservative calendar-day heuristic, allowing

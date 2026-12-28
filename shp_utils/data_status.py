@@ -75,6 +75,19 @@ def _leads_index(connection: sqlite3.Connection, table: str, column: str) -> boo
     return False
 
 
+class _PhaseClock:
+    """Log each SQLite phase's wall and CPU time: wall far above CPU means the read waited for the disk."""
+
+    def __init__(self, dataset_id: str) -> None:
+        self.dataset_id = dataset_id
+        self.wall, self.cpu = time.monotonic(), time.thread_time()
+
+    def done(self, phase: str, detail: str = "") -> None:
+        wall, cpu = time.monotonic(), time.thread_time()
+        LOGGER.info("Data status read dataset=%s phase=%s wall=%.3f cpu=%.3f%s", self.dataset_id, phase, wall - self.wall, cpu - self.cpu, detail)
+        self.wall, self.cpu = wall, cpu
+
+
 def _sqlite_stats(path: Path, dataset: Dataset, deadline: float) -> dict[str, Any]:
     connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
     # This is a once-per-refresh inventory, not an interactive request. One
@@ -86,26 +99,37 @@ def _sqlite_stats(path: Path, dataset: Dataset, deadline: float) -> dict[str, An
     try:
         connection.set_progress_handler(lambda: int(time.monotonic() >= deadline), 10_000)
         connection.execute("BEGIN")  # one snapshot for every statement below
+        clock = _PhaseClock(dataset.id)
+        rows = symbols = 0
+        first: str | None = None
+        last: str | None = None
+        newest_codes: list[str] = []
         # Expressions come only from the static definitions above, never user input.
-        row = connection.execute(
-            # COUNT(code) skips the NULL-code group, as COUNT(DISTINCT code) did.
-            f"SELECT TOTAL(n), COUNT(code), MIN(lo), MAX(hi) FROM "
-            f"(SELECT code, COUNT(*) AS n, MIN({dataset.period}) AS lo, MAX({dataset.period}) AS hi FROM {dataset.table} GROUP BY code)"
-        ).fetchone()
-        assert row is not None
-        rows, symbols, first, last = int(row[0]), row[1], row[2], row[3]
+        for code, count, low, high in connection.execute(
+            f"SELECT code, COUNT(*), MIN({dataset.period}), MAX({dataset.period}) FROM {dataset.table} GROUP BY code"
+        ):
+            rows += count
+            symbols += code is not None  # rows without a code are counted but are not a symbol
+            if low is not None and (first is None or low < first):
+                first = low
+            if high is not None and (last is None or high > last):
+                last, newest_codes = high, []
+            if code is not None and high is not None and high == last:
+                newest_codes.append(code)
+        clock.done("group_by_code")
         if dataset.observation_only or last is None:
             # Small tables; observation time is their only freshness signal.
             updated = connection.execute(f"SELECT MAX({dataset.updated}) FROM {dataset.table}").fetchone()[0]
-        elif _leads_index(connection, dataset.table, dataset.period):
+        elif _leads_index(connection, dataset.table, dataset.period) or not _leads_index(connection, dataset.table, "code"):
             updated = connection.execute(f"SELECT MAX({dataset.updated}) FROM {dataset.table} WHERE {dataset.period} = ?", [last]).fetchone()[0]
         else:
-            # No period-leading index: seek each code's newest row instead of scanning the table.
+            # No period-leading index: seek only the codes the pass above saw on the newest period.
+            # Listing the codes again with SELECT DISTINCT would read the whole index a second time.
             updated = connection.execute(
-                f"SELECT MAX(t.{dataset.updated}) FROM (SELECT DISTINCT code FROM {dataset.table}) AS c "
-                f"JOIN {dataset.table} AS t ON t.code = c.code AND t.{dataset.period} = ?",
-                [last],
+                f"SELECT MAX(t.{dataset.updated}) FROM json_each(?) AS c CROSS JOIN {dataset.table} AS t ON t.code = c.value AND t.{dataset.period} = ?",
+                [json.dumps(newest_codes), last],
             ).fetchone()[0]
+        clock.done("newest_period", f" codes={len(newest_codes)}")
         return {"rows": rows, "symbols": symbols, "data_period": {"from": first, "to": last}, "last_updated": updated}
     finally:
         connection.close()

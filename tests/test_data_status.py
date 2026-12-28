@@ -8,6 +8,7 @@ import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 
+import fetch_official_daily_price
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -297,3 +298,54 @@ def test_malformed_cached_entry_is_not_carried_and_others_still_publish(tmp_path
     assert entries["official_daily"]["status"] == "missing" and entries["official_daily"]["unavailable_reason"] == "read_deadline"
     assert entries["official_daily"]["rows"] is None and "carried_from" not in entries["official_daily"]
     assert entries["price_daily"]["status"] == "ok"
+
+
+def official_prices(root: Path) -> Path:
+    """The producer's real schema: no index leads with the date, one leads with the code."""
+    path = root / "official_daily.sqlite"
+    fetch_official_daily_price.init_db(path)
+    rows = [
+        ("TWSE", "2330", "2026-10-22", "2026-10-22T18:00:00+00:00"),
+        ("TWSE", "2330", "2026-10-23", RECENT),
+        ("TPEX", "6488", "2026-10-23", "2026-10-23T17:00:00+00:00"),
+        # An expired code observed after the newest day's rows were: its time is not the newest period's.
+        ("TPEX", "70001P", "2012-05-02", "2026-10-23T23:00:00+00:00"),
+        # One code listed in both markets is one symbol and two rows.
+        ("TPEX", "2330", "2010-01-04", "2026-10-23T23:30:00+00:00"),
+    ]
+    with sqlite3.connect(path) as connection:
+        connection.executemany("INSERT INTO official_daily_price (market, code, date, raw_fields_json, fetched_at) VALUES (?, ?, ?, '{}', ?)", rows)
+    return path
+
+
+def test_official_schema_statistics_come_from_one_index_pass(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = official_prices(tmp_path)
+    connect = sqlite3.connect
+    statements: list[str] = []
+
+    def traced(*args: object, **kwargs: object) -> sqlite3.Connection:
+        connection = connect(*args, **kwargs)  # type: ignore[call-overload]
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(data_status.sqlite3, "connect", traced)
+    entry = indexed(tmp_path)["official_daily"]
+    monkeypatch.undo()
+    assert (entry["rows"], entry["symbols"], entry["last_updated"]) == (5, 3, RECENT)
+    assert entry["data_period"] == {"from": "2010-01-04", "to": "2026-10-23"}
+    with sqlite3.connect(path) as connection:
+        plan = [row[3] for sql in statements if sql.startswith("SELECT") for row in connection.execute(f"EXPLAIN QUERY PLAN {sql}")]
+    # The full pass costs minutes on a cold disk, so listing the codes must not repeat it.
+    assert [step for step in plan if step.startswith("SCAN official_daily_price") or step.startswith("SCAN t")] == [
+        "SCAN official_daily_price USING COVERING INDEX idx_official_daily_price_code_date"
+    ]
+
+
+def test_each_sqlite_phase_logs_its_wall_and_cpu_time(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    official_prices(tmp_path)
+    caplog.set_level("INFO", logger=data_status.LOGGER.name)
+    indexed(tmp_path)
+    phases = [record.getMessage() for record in caplog.records if "Data status read dataset=official_daily " in record.getMessage()]
+    assert [message.split(" phase=")[1].split()[0] for message in phases] == ["group_by_code", "newest_period"]
+    assert all(" wall=" in message and " cpu=" in message for message in phases)
+    assert phases[1].endswith("codes=2")
