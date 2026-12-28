@@ -47,17 +47,9 @@ DATASETS = (
 )
 
 
-def _identity(path: Path) -> tuple[tuple[int, int] | None, ...]:
-    result: list[tuple[int, int] | None] = []
-    for source in (path, Path(str(path) + "-wal")):
-        try:
-            info = source.stat()
-            # An empty WAL holds no data; its modification time moves when a connection is
-            # opened or closed (monthly_revenue was "changed during read" on every run_daily).
-            result.append((info.st_size, 0 if source is not path and info.st_size == 0 else info.st_mtime_ns))
-        except FileNotFoundError:
-            result.append(None)
-    return tuple(result)
+def _identity(path: Path) -> tuple[int, int]:
+    info = path.stat()
+    return info.st_size, info.st_mtime_ns
 
 
 def _timestamp(value: str) -> datetime:
@@ -95,7 +87,7 @@ def _sqlite_stats(path: Path, dataset: Dataset, deadline: float) -> dict[str, An
     # prices) and exceeded this deadline on a cold cache; grouping by code lets
     # SQLite answer counts and period bounds from one pass, over a (code, period)
     # index where the artifact has one. The deadline is shared by every read of
-    # the artifact, retries included.
+    # the artifact.
     try:
         connection.set_progress_handler(lambda: int(time.monotonic() >= deadline), 10_000)
         connection.execute("BEGIN")  # one snapshot for every statement below
@@ -177,17 +169,21 @@ def _fresh(stats: dict[str, Any], dataset: Dataset, now: datetime) -> bool:
 
 
 class ArtifactChanged(ValueError):
-    """The artifact's size or modification time moved while it was being read."""
+    """A file without snapshots changed size or modification time while it was being read."""
 
 
 def _stable_stats(source: Path, dataset: Dataset) -> dict[str, Any]:
-    """Read once more if the artifact moved mid-read; a WAL checkpoint by another reader can do that."""
-    deadline = time.monotonic() + SQLITE_READ_SECONDS
+    """Statistics of one consistent state of the artifact.
+
+    A SQLite read transaction is a snapshot: commits and checkpoints made meanwhile move the
+    file's size and time but not what this connection sees, so such a read is kept and never
+    repeated. Parquet has no snapshot, so a file that moved mid-read is read once more.
+    """
+    if dataset.table:
+        return _sqlite_stats(source, dataset, time.monotonic() + SQLITE_READ_SECONDS)
     for attempt in range(1, STABLE_READ_ATTEMPTS + 1):
-        if attempt > 1 and time.monotonic() >= deadline:
-            raise sqlite3.OperationalError("interrupted")
         before = _identity(source)
-        stats = _sqlite_stats(source, dataset, deadline) if dataset.table else _parquet_stats(source)
+        stats = _parquet_stats(source)
         if before == _identity(source):
             return stats
         LOGGER.info("Data status dataset=%s changed during read attempt %d", dataset.id, attempt)

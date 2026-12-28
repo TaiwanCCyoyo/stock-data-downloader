@@ -47,11 +47,14 @@ the whole index again to list the codes.
 
 Each SQLite artifact logs its phases, `group_by_code` and `newest_period`, with
 `wall` and `cpu` seconds. Wall time far above CPU time means the read waited for
-the disk. A repeated pair after `changed during read attempt 1` means the
-artifact was read twice.
+the disk.
 
-All reads of an artifact share one SQLite snapshot and one deadline. That
-deadline includes the stability retry, which never starts after it has passed.
+All reads of an artifact share one SQLite snapshot and one deadline. A writer that
+commits or checkpoints meanwhile changes the file but not that snapshot, so the
+numbers describe the stored rows as of the start of the read, and the read is
+kept. Before 2026-12-28 a changed file size or time made the whole read repeat,
+and a second change discarded both reads: a backfill overlapping step 9b could
+double the time and still publish the previous run's numbers as `stale`.
 
 The JSON object has `schema: "producer-data-status.v1"`, a UTC `generated_at`, and
 `datasets`. Each dataset has `id`, a plain Chinese `name`, `data_period` with
@@ -66,21 +69,19 @@ A `missing` entry that could not be read also carries `unavailable_reason`:
 | --------------------- | ----------------------------------------------------------- |
 | `absent`              | The file does not exist.                                    |
 | `read_deadline`       | The read exceeded the 600-second deadline; the file exists. |
-| `changed_during_read` | The file moved during two consecutive reads.                |
+| `changed_during_read` | The Parquet file moved during two consecutive reads.        |
 | `unreadable`          | Any other read or validation failure.                       |
 
 When the reason is `read_deadline` or `changed_during_read` and the previous
 `data-status.json` held measured numbers, the entry keeps those numbers instead
 of nulls, is `stale`, and carries `carried_from` (the `generated_at` of the run
 that measured them; it does not advance on repeated misses). `absent` and
-`unreadable` stay `missing`. A busy writer, such as the official backfill
-overlapping step 9b, therefore no longer makes a healthy artifact look absent.
+`unreadable` stay `missing`.
 
 A readable empty artifact has no reason. The field is additive, so `v1` readers
-that ignore unknown keys are unaffected. An artifact whose size or modification
-time (including a non-empty WAL; an empty WAL's time is ignored) moves during a read is read once more before it is
-reported as `changed_during_read`, because a WAL checkpoint by another reader can
-move it without any data change.
+that ignore unknown keys are unaffected. A Parquet file whose size or modification
+time moves during a read is read once more before it is reported as
+`changed_during_read`. SQLite artifacts never report it.
 
 | ID                  | Artifact                   | Period                     | Freshness tolerance                        |
 | ------------------- | -------------------------- | -------------------------- | ------------------------------------------ |
@@ -111,8 +112,8 @@ when another market succeeded. Successful zero-row responses have no failure fla
 zero alone is never used as evidence of an error. The mapping's existing count keys
 and values remain compatible with callers.
 
-SQLite opens with `mode=ro` and reads committed WAL contents. Inputs are checked
-for size/modification changes (including WAL) across a read. Parquet scans only
+SQLite opens with `mode=ro` and reads committed WAL contents. Parquet is checked
+for size/modification changes across a read and scans only
 Code/Date in bounded batches. No table is created or modified. Readers must not
 open live artifacts during a scheduled write; the summary itself is a small file
 for later metadata-only discovery.
