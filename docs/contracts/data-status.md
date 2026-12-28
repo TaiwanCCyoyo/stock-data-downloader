@@ -46,8 +46,8 @@ only those. Before 2026-12-28 a second `SELECT DISTINCT code` statement scanned
 the whole index again to list the codes.
 
 Each SQLite artifact logs its phases, `group_by_code` and `newest_period`, with
-`wall` and `cpu` seconds. Wall time far above CPU time means the read waited for
-the disk.
+`wall` and `cpu` seconds. Wall time far above CPU time means the read was waiting;
+the disk is one possible cause, beside competing writers and a sleeping machine.
 
 All reads of an artifact share one SQLite snapshot and one deadline. A writer that
 commits or checkpoints meanwhile changes the file but not that snapshot, so the

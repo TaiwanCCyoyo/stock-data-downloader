@@ -68,7 +68,7 @@ def _leads_index(connection: sqlite3.Connection, table: str, column: str) -> boo
 
 
 class _PhaseClock:
-    """Log each SQLite phase's wall and CPU time: wall far above CPU means the read waited for the disk."""
+    """Log each SQLite phase's wall and CPU time: wall far above CPU means the read was waiting, for instance for the disk."""
 
     def __init__(self, dataset_id: str) -> None:
         self.dataset_id = dataset_id
