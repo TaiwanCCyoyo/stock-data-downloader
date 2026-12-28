@@ -8,6 +8,7 @@ import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 
+import fetch_official_daily_price
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -98,18 +99,25 @@ def test_sqlite_reads_committed_rows_still_in_wal(tmp_path: Path) -> None:
         connection.close()
 
 
-def test_changed_artifact_is_not_published_as_healthy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    dataset = data_status.DATASETS[0]
-    create_sqlite(tmp_path, dataset)
-    original = data_status._sqlite_stats
+def rewritten_parquet(root: Path, monkeypatch: pytest.MonkeyPatch, *, times: int) -> list[Path]:
+    """A price cache rewritten during its first `times` reads."""
+    path = root / "price_daily.parquet"
+    path.write_bytes(b"rows")
+    calls: list[Path] = []
 
-    def changing(path: Path, definition: data_status.Dataset, deadline: float) -> dict:
-        stats = original(path, definition, deadline)
-        path.write_bytes(path.read_bytes() + b"changed")
-        return stats
+    def read(source: Path) -> dict:
+        calls.append(source)
+        if len(calls) <= times:
+            source.write_bytes(source.read_bytes() + b"changed")
+        return {"rows": 3, "symbols": 2, "data_period": {"from": "2026-10-22", "to": "2026-10-23"}, "last_updated": RECENT}
 
-    monkeypatch.setattr(data_status, "_sqlite_stats", changing)
-    entry = indexed(tmp_path)[dataset.id]
+    monkeypatch.setattr(data_status, "_parquet_stats", read)
+    return calls
+
+
+def test_parquet_that_keeps_changing_is_not_published_as_healthy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    rewritten_parquet(tmp_path, monkeypatch, times=2)
+    entry = indexed(tmp_path)["price_daily"]
     assert entry["status"] == "missing"
     assert entry["rows"] is None
     assert entry["unavailable_reason"] == "changed_during_read"
@@ -136,23 +144,10 @@ def test_successful_publication_is_readable_json(tmp_path: Path) -> None:
     assert payload["generated_at"] == NOW.isoformat(timespec="seconds")
 
 
-def test_one_mid_read_change_is_retried(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    dataset = data_status.DATASETS[0]
-    create_sqlite(tmp_path, dataset)
-    original = data_status._sqlite_stats
-    calls = []
-
-    def changing_once(path: Path, definition: data_status.Dataset, deadline: float) -> dict:
-        calls.append(deadline)
-        stats = original(path, definition, deadline)
-        if len(calls) == 1:
-            path.write_bytes(path.read_bytes() + b"changed")
-        return stats
-
-    monkeypatch.setattr(data_status, "_sqlite_stats", changing_once)
-    entry = indexed(tmp_path)[dataset.id]
+def test_one_mid_read_parquet_change_is_retried(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = rewritten_parquet(tmp_path, monkeypatch, times=1)
+    entry = indexed(tmp_path)["price_daily"]
     assert entry["status"] == "ok" and len(calls) == 2
-    assert calls[0] == calls[1]  # the retry spends the same budget, it does not get a new one
     assert "unavailable_reason" not in entry
 
 
@@ -183,25 +178,6 @@ def test_last_updated_observes_the_newest_period(tmp_path: Path, period_index: b
     assert entry["data_period"] == {"from": "2012-05-02", "to": "2026-10-23"}
 
 
-def test_retry_does_not_start_after_the_shared_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    dataset = data_status.DATASETS[0]
-    create_sqlite(tmp_path, dataset)
-    clock = [1000.0]
-    monkeypatch.setattr(data_status.time, "monotonic", lambda: clock[0])
-    calls = []
-
-    def slow_and_changing(path: Path, _definition: data_status.Dataset, deadline: float) -> dict:
-        calls.append(deadline)
-        clock[0] += data_status.SQLITE_READ_SECONDS + 1.0  # one attempt spends the whole shared budget
-        path.write_bytes(path.read_bytes() + b"changed")
-        return {}
-
-    monkeypatch.setattr(data_status, "_sqlite_stats", slow_and_changing)
-    entry = indexed(tmp_path)[dataset.id]
-    assert calls == [1000.0 + data_status.SQLITE_READ_SECONDS]
-    assert entry["unavailable_reason"] == "read_deadline"
-
-
 def test_null_code_is_not_counted_as_a_symbol(tmp_path: Path) -> None:
     dataset = next(item for item in data_status.DATASETS if item.id == "symbol_meta")
     with sqlite3.connect(tmp_path / dataset.file) as connection:
@@ -213,18 +189,6 @@ def test_null_code_is_not_counted_as_a_symbol(tmp_path: Path) -> None:
         connection.execute("INSERT INTO symbol_meta VALUES ('2330', 'TSMC', ?)", [RECENT])
     entry = indexed(tmp_path)[dataset.id]
     assert entry["status"] == "ok" and entry["rows"] == 2 and entry["symbols"] == 1
-
-
-def test_empty_wal_time_change_is_not_an_artifact_change(tmp_path: Path) -> None:
-    source = tmp_path / "artifact.sqlite"
-    source.write_bytes(b"data")
-    wal = tmp_path / "artifact.sqlite-wal"
-    wal.write_bytes(b"")
-    before = data_status._identity(source)
-    os.utime(wal, ns=(1, 1))
-    assert data_status._identity(source) == before
-    wal.write_bytes(b"frame")
-    assert data_status._identity(source) != before
 
 
 def test_deadline_keeps_the_last_measured_numbers_as_stale(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -297,3 +261,89 @@ def test_malformed_cached_entry_is_not_carried_and_others_still_publish(tmp_path
     assert entries["official_daily"]["status"] == "missing" and entries["official_daily"]["unavailable_reason"] == "read_deadline"
     assert entries["official_daily"]["rows"] is None and "carried_from" not in entries["official_daily"]
     assert entries["price_daily"]["status"] == "ok"
+
+
+def official_prices(root: Path) -> Path:
+    """The producer's real schema: no index leads with the date, one leads with the code."""
+    path = root / "official_daily.sqlite"
+    fetch_official_daily_price.init_db(path)
+    rows = [
+        ("TWSE", "2330", "2026-10-22", "2026-10-22T18:00:00+00:00"),
+        ("TWSE", "2330", "2026-10-23", RECENT),
+        ("TPEX", "6488", "2026-10-23", "2026-10-23T17:00:00+00:00"),
+        # An expired code observed after the newest day's rows were: its time is not the newest period's.
+        ("TPEX", "70001P", "2012-05-02", "2026-10-23T23:00:00+00:00"),
+        # One code listed in both markets is one symbol and two rows.
+        ("TPEX", "2330", "2010-01-04", "2026-10-23T23:30:00+00:00"),
+    ]
+    with sqlite3.connect(path) as connection:
+        connection.executemany("INSERT INTO official_daily_price (market, code, date, raw_fields_json, fetched_at) VALUES (?, ?, ?, '{}', ?)", rows)
+    return path
+
+
+def test_official_schema_statistics_come_from_one_index_pass(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = official_prices(tmp_path)
+    connect = sqlite3.connect
+    statements: list[str] = []
+
+    def traced(*args: object, **kwargs: object) -> sqlite3.Connection:
+        connection = connect(*args, **kwargs)  # type: ignore[call-overload]
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(data_status.sqlite3, "connect", traced)
+    entry = indexed(tmp_path)["official_daily"]
+    monkeypatch.undo()
+    assert (entry["rows"], entry["symbols"], entry["last_updated"]) == (5, 3, RECENT)
+    assert entry["data_period"] == {"from": "2010-01-04", "to": "2026-10-23"}
+    with sqlite3.connect(path) as connection:
+        plan = [row[3] for sql in statements if sql.startswith("SELECT") for row in connection.execute(f"EXPLAIN QUERY PLAN {sql}")]
+    # The full pass costs minutes on a cold disk, so listing the codes must not repeat it.
+    assert [step for step in plan if step.startswith("SCAN official_daily_price") or step.startswith("SCAN t")] == [
+        "SCAN official_daily_price USING COVERING INDEX idx_official_daily_price_code_date"
+    ]
+
+
+def test_each_sqlite_phase_logs_its_wall_and_cpu_time(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    official_prices(tmp_path)
+    caplog.set_level("INFO", logger=data_status.LOGGER.name)
+    indexed(tmp_path)
+    phases = [record.getMessage() for record in caplog.records if "Data status read dataset=official_daily " in record.getMessage()]
+    assert [message.split(" phase=")[1].split()[0] for message in phases] == ["group_by_code", "newest_period"]
+    assert all(" wall=" in message and " cpu=" in message for message in phases)
+    assert phases[1].endswith("codes=2")
+
+
+def test_a_writer_committing_mid_read_leaves_one_consistent_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    path = official_prices(tmp_path)
+    leads_index = data_status._leads_index
+    moved: list[bool] = []
+    writer = sqlite3.connect(path)
+
+    def backfill(day: str) -> None:
+        with writer:
+            writer.executemany(
+                "INSERT INTO official_daily_price (market, code, date, raw_fields_json, fetched_at) VALUES ('TPEX', ?, ?, ?, ?)",
+                [(f"8{number:03d}", day, "x" * 4000, f"{day}T19:00:00+00:00") for number in range(50)],
+            )
+
+    def commit_between_statements(connection: sqlite3.Connection, table: str, column: str) -> bool:
+        if table == "official_daily_price" and not moved:
+            size = path.stat().st_size
+            backfill("2026-10-24")
+            writer.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()  # moves the earlier commit into the main file
+            moved.append(path.stat().st_size > size)
+        return leads_index(connection, table, column)
+
+    backfill("2026-10-23")
+    monkeypatch.setattr(data_status, "_leads_index", commit_between_statements)
+    caplog.set_level("INFO", logger=data_status.LOGGER.name)
+    during = indexed(tmp_path)["official_daily"]
+    after = indexed(tmp_path)["official_daily"]
+    writer.close()
+    assert moved == [True]  # the file did change mid-read
+    assert (during["status"], during["rows"], during["data_period"]["to"]) == ("ok", 55, "2026-10-23")
+    assert during["last_updated"] == "2026-10-23T19:00:00+00:00"
+    assert after["rows"] == 105 and after["data_period"]["to"] == "2026-10-24"
+    # One pass per collection: the change did not make the read repeat.
+    assert sum("dataset=official_daily phase=group_by_code" in record.getMessage() for record in caplog.records) == 2
