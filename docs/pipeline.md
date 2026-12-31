@@ -247,7 +247,7 @@ reading, local-only generation, reuse limits and preservation requirements.
 
 `fetch_issued_shares.py` writes `data/issued_shares.sqlite`: shares issued per security on the last session of each
 finished year since 2010, for market capitalization and turnover rate. TPEx comes from the daily rows already stored;
-TWSE needs one MI_QFIIS request per year. Run it by hand once a year; it is not part of the daily update.
+TWSE needs one MI_QFIIS page per year (a few requests to find the last session). Run it by hand once a year; it is not part of the daily update.
 
 Use `uv run scripts/<name>.py --help` to inspect options on argparse-based CLIs.
 The deprecated dividend downloader remains at `scripts/fetch_dividends.py`, with
