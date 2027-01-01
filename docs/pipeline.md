@@ -241,8 +241,13 @@ reading, local-only generation, reuse limits and preservation requirements.
 | Official bulk daily prices                | [fetch_official_daily_price.py](../scripts/fetch_official_daily_price.py)                                        |
 | Bounded official history                  | [backfill_official_history.py](../scripts/backfill_official_history.py), [source notes](tpex-history-sources.md) |
 | Security metadata                         | [fetch_symbol_meta.py](../scripts/fetch_symbol_meta.py)                                                          |
+| Year-end shares issued                    | [fetch_issued_shares.py](../scripts/fetch_issued_shares.py)                                                      |
 | Local integrity report                    | [check_data_integrity.py](../scripts/check_data_integrity.py)                                                    |
 | Explicit evidence capture or price export | [Evidence guides](README.md#evidence-and-source-guides)                                                          |
+
+`fetch_issued_shares.py` writes `data/issued_shares.sqlite`: shares issued per security on the last session of each
+finished year since 2010, for market capitalization and turnover rate. TPEx comes from the daily rows already stored;
+TWSE needs one MI_QFIIS page per year (a few requests to find the last session). Run it by hand once a year; it is not part of the daily update.
 
 Use `uv run scripts/<name>.py --help` to inspect options on argparse-based CLIs.
 The deprecated dividend downloader remains at `scripts/fetch_dividends.py`, with
