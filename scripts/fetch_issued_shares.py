@@ -36,7 +36,6 @@ logger = logging.getLogger(__name__)
 
 TWSE_FOREIGN_HOLDINGS_URL = "https://www.twse.com.tw/rwd/zh/fund/MI_QFIIS"
 CODE, NAME, SHARES = "證券代號", "證券名稱", "發行股數"
-NO_DATA = "很抱歉，沒有符合條件的資料!"  # what TWSE answers for a closed day
 FIRST_YEAR = 2010
 MOST_CLOSED_DAYS = 9  # before a year end; more than that is not a holiday
 MIN_COVER = 0.95
@@ -77,7 +76,7 @@ def run_fetch(years: range, db_path: Path, price_db_path: Path, raw_dir: Path, *
             if not missing:
                 continue
             try:
-                day, payload = year_end(year, raw_dir, ask, sleep)
+                day, payload = year_end(prices, year, raw_dir, ask, sleep)
             except (ValueError, RuntimeError) as error:
                 logger.error("%s: %s", year, error)
                 failed += [f"{market} {year}" for market in missing]
@@ -108,11 +107,12 @@ def init_db(conn: sqlite3.Connection) -> None:
     )
 
 
-def year_end(year: int, raw_dir: Path, ask: Callable[[str], Any], sleep: float) -> tuple[str, dict[str, Any]]:
+def year_end(prices: sqlite3.Connection, year: int, raw_dir: Path, ask: Callable[[str], Any], sleep: float) -> tuple[str, dict[str, Any]]:
     """The year's last session and its TWSE page: from December 31 back, the first day TWSE has rows for.
 
-    Only TWSE's own "no matching data" answer counts as a closed day. The local price database is not asked, because
-    its last date can be a gap. Both markets share one calendar.
+    A closed day is answered like an open one, `OK` with its own date and the same fields, but with no row and `total` 0
+    (read on 2021-12-31, 2022-12-31 and 2011-12-31). Such a page of a day with stored TWSE prices is a gap, not a closed
+    day, and stops. The last stored date is never taken for the year end. Both markets share one calendar.
     """
     for back in range(MOST_CLOSED_DAYS + 1):
         day = (date(year, 12, 31) - timedelta(days=back)).isoformat()
@@ -121,11 +121,15 @@ def year_end(year: int, raw_dir: Path, ask: Callable[[str], Any], sleep: float) 
         payload = json.loads(path.read_text(encoding="utf-8")) if kept else ask(day)
         if not kept:
             time.sleep(sleep)
-        if isinstance(payload, dict) and payload.get("stat") == NO_DATA and not payload.get("data"):
-            continue
-        if not isinstance(payload, dict) or payload.get("stat") != "OK" or not payload.get("data") or str(payload.get("date")) != day.replace("-", ""):
+        if not isinstance(payload, dict) or payload.get("stat") != "OK" or str(payload.get("date")) != day.replace("-", ""):
             about = {name: payload.get(name) for name in ("stat", "date", "fields")} if isinstance(payload, dict) else type(payload).__name__
             raise ValueError(f"not a page of {day}: {about}")
+        if payload.get("data") == [] and payload.get("total") == 0:
+            if prices.execute("SELECT 1 FROM official_daily_price WHERE market = ? AND date = ? LIMIT 1", (MARKET_TWSE, day)).fetchone():
+                raise ValueError(f"the page of {day} is empty, but TWSE prices of that day are stored")
+            continue
+        if not payload.get("data"):
+            raise ValueError(f"the page of {day} has no rows and does not say so: total {payload.get('total')}")
         if not kept:
             raw_dir.mkdir(parents=True, exist_ok=True)
             temporary = path.with_suffix(".partial")
